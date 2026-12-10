@@ -15,9 +15,9 @@
 #   schedule off after 60 days without activity in the repository. It needs "actions: write" from
 #   the caller; a failed call is a warning, not a failure. No commits.
 #
-# Licensed packages (Oxygen, ACF Pro) are fetched with organisation secrets into $RUNNER_TEMP,
-# outside the workspace, and never cached, uploaded or printed. Without the secrets those stacks
-# are skipped with a note. Nothing here may contain private data: this repository is public.
+# Licensed packages (Oxygen, ACF Pro) come from the organisation's private package repository,
+# cloned with a read-only deploy key into $RUNNER_TEMP, outside the workspace, and are never
+# cached, uploaded or printed. Without the key those stacks are skipped with a note. Nothing here may contain private data: this repository is public.
 
 name: WordPress compatibility
 
@@ -67,8 +67,6 @@ on:
     secrets:
       CI_VENDOR_DEPLOY_KEY:
         required: false
-      ACF_PRO_KEY:
-        required: false
 
 permissions:
   contents: read
@@ -103,7 +101,6 @@ jobs:
           FORCE: ${{ inputs.force }}
           PRETEND: ${{ inputs.pretend-tested-up-to }}
           HAS_VENDOR_KEY: ${{ secrets.CI_VENDOR_DEPLOY_KEY != '' }}
-          HAS_ACF_PRO_KEY: ${{ secrets.ACF_PRO_KEY != '' }}
         run: |
           set -euo pipefail
           field() { grep -m1 -iE "^$1:" readme.txt | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]\r]+$//' || true; }
@@ -137,8 +134,9 @@ jobs:
           skipped=0; keep='[]'
           for stack in $(jq -r '.[]' <<<"$STACKS"); do
             missing=''
-            [[ "$stack" == *oxygen* ]] && [ "$HAS_VENDOR_KEY" != true ] && missing="CI_VENDOR_DEPLOY_KEY"
-            [[ "$stack" == *acf-pro* ]] && [ "$HAS_ACF_PRO_KEY" != true ] && missing="${missing:+$missing and }ACF_PRO_KEY"
+            if [[ "$stack" == *oxygen* || "$stack" == *acf-pro* ]] && [ "$HAS_VENDOR_KEY" != true ]; then
+              missing="CI_VENDOR_DEPLOY_KEY"
+            fi
             if [ -n "$missing" ]; then
               echo "::notice title=Skipped stack $stack::The secret $missing is not available to this run (not set yet, or a fork). These tests did not run."
               echo "- Skipped **$stack**: secret $missing not available." >> "$GITHUB_STEP_SUMMARY"
@@ -418,8 +416,8 @@ jobs:
           wpci get /wp-admin/plugins.php "$WPCI_TMP/plugins.html" --admin
           if [ -f tests/ci/run.sh ]; then bash tests/ci/run.sh bare; else echo "No tests/ci/run.sh in this plugin."; fi
 
-      - name: Fetch Oxygen (licensed, outside the workspace)
-        if: contains(matrix.stack, 'oxygen')
+      - name: Fetch the licensed packages (outside the workspace)
+        if: contains(matrix.stack, 'oxygen') || contains(matrix.stack, 'acf-pro')
         env:
           CI_VENDOR_DEPLOY_KEY: ${{ secrets.CI_VENDOR_DEPLOY_KEY }}
         run: |
@@ -433,30 +431,6 @@ jobs:
             git clone --quiet --depth 1 git@github.com:hginnerup-wordpress/ci-vendor.git "$RUNNER_TEMP/ci-vendor"
           rm -rf "$keydir"
           echo "Fetched the licensed packages into the runner's temp folder."
-
-      - name: Fetch ACF Pro (licensed, outside the workspace)
-        if: contains(matrix.stack, 'acf-pro')
-        env:
-          ACF_PRO_KEY: ${{ secrets.ACF_PRO_KEY }}
-          ACF_PRO_SITE_URL: ${{ vars.ACF_PRO_SITE_URL }}
-        run: |
-          set -euo pipefail
-          umask 077
-          dir="$RUNNER_TEMP/acf-pro"
-          mkdir -p "$dir"
-          cat > "$dir/composer.json" <<'JSON'
-          {
-            "repositories": [{"type": "composer", "url": "https://connect.advancedcustomfields.com"}],
-            "require": {"wpengine/advanced-custom-fields-pro": "*"},
-            "config": {"allow-plugins": false}
-          }
-          JSON
-          COMPOSER_AUTH=$(jq -cn --arg u "$ACF_PRO_KEY" --arg p "${ACF_PRO_SITE_URL:-http://localhost}" \
-            '{"http-basic": {"connect.advancedcustomfields.com": {"username": $u, "password": $p}}}')
-          COMPOSER_AUTH="$COMPOSER_AUTH" COMPOSER_CACHE_DIR="$dir/cache" \
-            composer install --working-dir="$dir" --no-interaction --no-progress --quiet
-          test -f "$dir/vendor/wpengine/advanced-custom-fields-pro/acf.php"
-          echo "Fetched ACF Pro into the runner's temp folder."
 
       - name: Install the stack (${{ matrix.stack }})
         env:
@@ -477,8 +451,16 @@ jobs:
               none) ;;
               oxygen4) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN4_VERSION.zip" --quiet; activate oxygen ;;
               oxygen6) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN6_VERSION.zip" --quiet; activate oxygen ;;
-              acf-pro) cp -r "$RUNNER_TEMP/acf-pro/vendor/wpengine/advanced-custom-fields-pro" "$plugins/"
-                       activate advanced-custom-fields-pro ;;
+              acf-pro)
+                # The package repository keeps the newest ACF Pro and names it in acf-pro/latest.txt.
+                acf=$(cat "$RUNNER_TEMP/ci-vendor/acf-pro/latest.txt" 2>/dev/null || true)
+                if ! [[ "$acf" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] \
+                  || [ ! -f "$RUNNER_TEMP/ci-vendor/acf-pro/advanced-custom-fields-pro-$acf.zip" ]; then
+                  echo "::error::The package repository has no usable ACF Pro (acf-pro/latest.txt)."
+                  exit 1
+                fi
+                wp plugin install "$RUNNER_TEMP/ci-vendor/acf-pro/advanced-custom-fields-pro-$acf.zip" --quiet
+                activate advanced-custom-fields-pro ;;
               scf) wp plugin install secure-custom-fields --quiet; activate secure-custom-fields ;;
               acf) wp plugin install advanced-custom-fields --quiet; activate advanced-custom-fields ;;
               *) echo "::error::Unknown stack part: $part"; exit 1 ;;
@@ -526,7 +508,7 @@ jobs:
 
       - name: Remove the licensed packages and the test site
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ci-vendor" "$RUNNER_TEMP/ci-vendor-ssh" "$RUNNER_TEMP/acf-pro" "$RUNNER_TEMP/wordpress"
+        run: rm -rf "$RUNNER_TEMP/ci-vendor" "$RUNNER_TEMP/ci-vendor-ssh" "$RUNNER_TEMP/wordpress"
 
   result:
     name: Result
