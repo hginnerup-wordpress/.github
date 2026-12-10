@@ -50,7 +50,7 @@ Licensed parts need organisation secrets. When a secret isn't available (not set
 | `oxygen4`, `oxygen6` | `oxygen/oxygen-<version>.zip` in the organisation's private package repository | `CI_VENDOR_DEPLOY_KEY` (read-only deploy key) |
 | `acf-pro` | ACF's Composer repository (`connect.advancedcustomfields.com`) | `ACF_PRO_KEY`; the site URL ACF checks the licence against is the variable `ACF_PRO_SITE_URL` (default `http://localhost`) |
 
-Licensed files stay under `$RUNNER_TEMP`, outside the workspace. The workflow uses no cache and uploads no artifacts, and it deletes the files at the end of each job.
+Licensed files stay under `$RUNNER_TEMP`, outside the workspace, only in the test jobs, and are deleted at the end of each job. The workflow uses no cache. The only artifact is Plugin Check's result list, uploaded by WordPress's Plugin Check action from a job that never fetches licensed files.
 
 ### The plugin's side
 
