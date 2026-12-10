@@ -16,7 +16,6 @@ jobs:
       actions: read     # failing job names for the issue
     secrets:
       CI_VENDOR_DEPLOY_KEY: ${{ secrets.CI_VENDOR_DEPLOY_KEY }}
-      ACF_PRO_KEY: ${{ secrets.ACF_PRO_KEY }}
     with:
       slug: my-plugin
       main-file: my-plugin.php
@@ -43,12 +42,12 @@ It never changes a version, tags, releases or deploys code.
 
 A stack joins parts with `+`: `none`, `oxygen4`, `oxygen6`, `acf-pro`, `scf` (Secure Custom Fields from WordPress.org), `acf` (the free ACF from WordPress.org).
 
-Licensed parts need organisation secrets. When a secret isn't available (not set yet, or a fork), the plan skips that stack with a note, and "Tested up to" is not raised until every stack has run.
+Licensed parts come from the organisation's private package repository and need the secret `CI_VENDOR_DEPLOY_KEY`. When it isn't available (not set yet, or a fork), the plan skips those stacks with a note, and "Tested up to" is not raised until every stack has run. No test run contacts a licence server.
 
 | Part | Source | Secret |
 | --- | --- | --- |
 | `oxygen4`, `oxygen6` | `oxygen/oxygen-<version>.zip` in the organisation's private package repository | `CI_VENDOR_DEPLOY_KEY` (read-only deploy key) |
-| `acf-pro` | ACF's Composer repository (`connect.advancedcustomfields.com`) | `ACF_PRO_KEY`; the site URL ACF checks the licence against is the variable `ACF_PRO_SITE_URL` (default `http://localhost`) |
+| `acf-pro` | `acf-pro/advanced-custom-fields-pro-<version>.zip` in the same repository, the version named in `acf-pro/latest.txt` (kept current there) | `CI_VENDOR_DEPLOY_KEY` |
 
 Licensed files stay under `$RUNNER_TEMP`, outside the workspace, only in the test jobs, and are deleted at the end of each job. The workflow uses no cache. The only artifact is Plugin Check's result list, uploaded by WordPress's Plugin Check action from a job that never fetches licensed files.
 
