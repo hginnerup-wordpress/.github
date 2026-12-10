@@ -11,6 +11,9 @@
 #   WordPress.org, from the environment "wordpress-org-readme". It never changes a version,
 #   tags, releases or deploys code.
 # - When a scheduled or manual run fails, it opens an issue (or updates the open one).
+# - On a scheduled or manual run it re-enables the calling workflow, so GitHub doesn't switch the
+#   schedule off after 60 days without activity in the repository. It needs "actions: write" from
+#   the caller; a failed call is a warning, not a failure. No commits.
 #
 # Licensed packages (Oxygen, ACF Pro) are fetched with organisation secrets into $RUNNER_TEMP,
 # outside the workspace, and never cached, uploaded or printed. Without the secrets those stacks
@@ -154,6 +157,39 @@ jobs:
             echo "### WordPress $wp (Tested up to: $tested)"
             if [ "$run" = true ]; then echo "Testing: \`$matrix\`"; else echo "Nothing new. No tests run."; fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  keepalive:
+    name: Keep the schedule on
+    # GitHub turns scheduled workflows in a public repository off after 60 days without activity.
+    # Enabling the calling workflow again on each scheduled or manual run keeps it on, without
+    # commits. Never on push or pull requests. The only job with "actions: write".
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Enable the calling workflow again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # In a called workflow this is the caller: owner/repo/.github/workflows/<file>@<ref>.
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -uo pipefail
+          path="${WORKFLOW_REF%%@*}"
+          file="${path##*/}"
+          warn() { echo "::warning title=Keep the schedule on::$1"; echo "Warning: $1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          case "$file" in
+            *.yml|*.yaml) ;;
+            *) warn "Could not find the calling workflow's file in '$WORKFLOW_REF'. The schedule was not renewed." ;;
+          esac
+          if ! gh api -X PUT "repos/$REPO/actions/workflows/$file/enable" --silent; then
+            warn "Could not enable $file again (does the caller grant actions: write?). GitHub may switch its schedule off after 60 days without activity."
+          fi
+          state=$(gh api "repos/$REPO/actions/workflows/$file" --jq .state) || state=unknown
+          echo "Enabled $file again. State: $state."
+          echo "Schedule renewed: \`$file\` is $state." >> "$GITHUB_STEP_SUMMARY"
+          if [ "$state" != active ]; then warn "$file is $state after enabling it."; fi
 
   plugin-check:
     name: Plugin Check
