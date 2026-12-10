@@ -178,7 +178,8 @@ jobs:
         with:
           build-dir: ${{ env.BUILD_DIR }}
           slug: ${{ inputs.slug }}
-          ignore-codes: ${{ inputs.plugin-check-ignore-codes }}
+          # An older "Tested up to" is what this workflow raises after the tests, so it can't fail them.
+          ignore-codes: ${{ inputs.plugin-check-ignore-codes && format('outdated_tested_upto_header,{0}', inputs.plugin-check-ignore-codes) || 'outdated_tested_upto_header' }}
 
   test:
     name: PHP ${{ matrix.php }} · ${{ matrix.stack }}
@@ -277,7 +278,7 @@ jobs:
                   [$code, , $err] = http("$site/wp-login.php", true, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query([
                       'log' => getenv('WP_ADMIN_USER'), 'pwd' => getenv('WP_ADMIN_PASS'), 'testcookie' => '1', 'redirect_to' => "$site/wp-admin/"])]);
                   $cookies = is_file($jar) ? (string) file_get_contents($jar) : '';
-                  $code === 302 && str_contains($cookies, 'wordpress_logged_in_') ? ok('logged in') : fail("Login failed (HTTP $code $err)");
+                  $code === 302 && strpos($cookies, 'wordpress_logged_in_') !== false ? ok('logged in') : fail("Login failed (HTTP $code $err)");
                   break;
               case 'get':
                   [$path, $file] = $args + ['', ''];
@@ -310,7 +311,7 @@ jobs:
               case 'no-html':
                   $html = (string) file_get_contents((string) array_shift($args));
                   foreach ($args as $snippet) {
-                      $has = str_contains($html, $snippet);
+                      $has = strpos($html, $snippet) !== false;
                       if ($cmd === 'html') {
                           $has ? ok("HTML has $snippet") : fail("HTML lacks $snippet");
                       } else {
