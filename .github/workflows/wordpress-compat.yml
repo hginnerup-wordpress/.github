@@ -42,12 +42,6 @@ on:
           acf-pro, scf (Secure Custom Fields), acf (free ACF). Example: ["none","oxygen4+acf-pro"].
         type: string
         default: '["none"]'
-      oxygen4-version:
-        type: string
-        default: 4.9.1
-      oxygen6-version:
-        type: string
-        default: 6.2.2
       plugin-check-ignore-codes:
         description: Plugin Check codes to ignore (comma-separated), for known false positives.
         type: string
@@ -433,9 +427,6 @@ jobs:
           echo "Fetched the licensed packages into the runner's temp folder."
 
       - name: Install the stack (${{ matrix.stack }})
-        env:
-          OXYGEN4_VERSION: ${{ inputs.oxygen4-version }}
-          OXYGEN6_VERSION: ${{ inputs.oxygen6-version }}
         run: |
           set -euo pipefail
           plugins="$WP_DIR/wp-content/plugins"
@@ -445,12 +436,26 @@ jobs:
             wp plugin is-active "$1" || wp plugin activate "$1" --quiet
             wp plugin is-active "$1" || { echo "::error::$1 does not activate."; exit 1; }
           }
+          # The package repository keeps the newest Oxygen of each major and names it in
+          # oxygen/latest-<major>.txt.
+          oxygen_zip() {
+            local version
+            version=$(cat "$RUNNER_TEMP/ci-vendor/oxygen/latest-$1.txt" 2>/dev/null || true)
+            if ! [[ "$version" =~ ^$1(\.[0-9]+){1,3}$ ]] \
+              || [ ! -f "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$version.zip" ]; then
+              echo "::error::The package repository has no usable Oxygen $1 (oxygen/latest-$1.txt)." >&2
+              return 1
+            fi
+            echo "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$version.zip"
+          }
           for part in ${STACK//+/ }; do
             echo "Installing $part"
             case "$part" in
               none) ;;
-              oxygen4) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN4_VERSION.zip" --quiet; activate oxygen ;;
-              oxygen6) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN6_VERSION.zip" --quiet; activate oxygen ;;
+              oxygen4|oxygen6)
+                zip=$(oxygen_zip "${part#oxygen}") || exit 1
+                wp plugin install "$zip" --quiet
+                activate oxygen ;;
               acf-pro)
                 # The package repository keeps the newest ACF Pro and names it in acf-pro/latest.txt.
                 acf=$(cat "$RUNNER_TEMP/ci-vendor/acf-pro/latest.txt" 2>/dev/null || true)

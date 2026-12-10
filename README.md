@@ -46,7 +46,7 @@ Licensed parts come from the organisation's private package repository and need 
 
 | Part | Source | Secret |
 | --- | --- | --- |
-| `oxygen4`, `oxygen6` | `oxygen/oxygen-<version>.zip` in the organisation's private package repository | `CI_VENDOR_DEPLOY_KEY` (read-only deploy key) |
+| `oxygen4`, `oxygen6` | `oxygen/oxygen-<version>.zip` in the organisation's private package repository, the version named in `oxygen/latest-4.txt` or `oxygen/latest-6.txt` (kept current there) | `CI_VENDOR_DEPLOY_KEY` (read-only deploy key) |
 | `acf-pro` | `acf-pro/advanced-custom-fields-pro-<version>.zip` in the same repository, the version named in `acf-pro/latest.txt` (kept current there) | `CI_VENDOR_DEPLOY_KEY` |
 
 Licensed files stay under `$RUNNER_TEMP`, outside the workspace, only in the test jobs, and are deleted at the end of each job. The workflow uses no cache. The only artifact is Plugin Check's result list, uploaded by WordPress's Plugin Check action from a job that never fetches licensed files.
