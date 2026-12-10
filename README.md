@@ -42,12 +42,7 @@ It never changes a version, tags, releases or deploys code.
 
 A stack joins parts with `+`: `none`, `oxygen4`, `oxygen6`, `acf-pro`, `scf` (Secure Custom Fields from WordPress.org), `acf` (the free ACF from WordPress.org).
 
-Licensed parts come from the organisation's private package repository and need the secret `CI_VENDOR_DEPLOY_KEY`. When it isn't available (not set yet, or a fork), the plan skips those stacks with a note, and "Tested up to" is not raised until every stack has run. No test run contacts a licence server.
-
-| Part | Source | Secret |
-| --- | --- | --- |
-| `oxygen4`, `oxygen6` | `oxygen/oxygen-<version>.zip` in the organisation's private package repository, the version named in `oxygen/latest-4.txt` or `oxygen/latest-6.txt` (kept current there) | `CI_VENDOR_DEPLOY_KEY` (read-only deploy key) |
-| `acf-pro` | `acf-pro/advanced-custom-fields-pro-<version>.zip` in the same repository, the version named in `acf-pro/latest.txt` (kept current there) | `CI_VENDOR_DEPLOY_KEY` |
+Licensed parts (`oxygen4`, `oxygen6`, `acf-pro`) are installed from the newest version the organisation keeps for CI and need the organisation secret `CI_VENDOR_DEPLOY_KEY`, which the caller passes on. When it isn't available (not set yet, or a fork), the plan skips those stacks with a note, and "Tested up to" is not raised until every stack has run. No test run contacts a licence server.
 
 Licensed files stay under `$RUNNER_TEMP`, outside the workspace, only in the test jobs, and are deleted at the end of each job. The workflow uses no cache. The only artifact is Plugin Check's result list, uploaded by WordPress's Plugin Check action from a job that never fetches licensed files.
 
