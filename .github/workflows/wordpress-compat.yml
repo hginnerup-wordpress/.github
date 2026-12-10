@@ -1,0 +1,677 @@
+# WordPress compatibility tests for the organisation's plugins, called from each plugin repo.
+#
+# - Asks WordPress.org for the newest WordPress and compares it with "Tested up to" in readme.txt.
+#   A scheduled run with nothing new stops here, quietly.
+# - Tests the plugin on a fresh WordPress with the newest version, on the plugin's lowest PHP
+#   ("Requires PHP") and the highest PHP given by the caller: php -l, Plugin Check, activation
+#   without anything else, then each stack (builder and field plugins) with the plugin's own
+#   fixtures and checks in tests/ci/run.sh. PHP warnings and notices from the plugin fail the run.
+# - When everything passes on a newer WordPress, it commits "Tested up to: <major.minor>" to
+#   readme.txt on the default branch and sends only readme.txt (and .wordpress-org/) to
+#   WordPress.org, from the environment "wordpress-org-readme". It never changes a version,
+#   tags, releases or deploys code.
+# - When a scheduled or manual run fails, it opens an issue (or updates the open one).
+#
+# Licensed packages (Oxygen, ACF Pro) are fetched with organisation secrets into $RUNNER_TEMP,
+# outside the workspace, and never cached, uploaded or printed. Without the secrets those stacks
+# are skipped with a note. Nothing here may contain private data: this repository is public.
+
+name: WordPress compatibility
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: Plugin slug (folder name and WordPress.org slug).
+        type: string
+        required: true
+      main-file:
+        description: The plugin's main PHP file, relative to the repository root.
+        type: string
+        required: true
+      php-max:
+        description: Highest PHP version the plugin supports. The lowest comes from "Requires PHP".
+        type: string
+        default: '8.5'
+      stacks:
+        description: >-
+          JSON list of stacks to test. A stack joins parts with "+": none, oxygen4, oxygen6,
+          acf-pro, scf (Secure Custom Fields), acf (free ACF). Example: ["none","oxygen4+acf-pro"].
+        type: string
+        default: '["none"]'
+      oxygen4-version:
+        type: string
+        default: 4.9.1
+      oxygen6-version:
+        type: string
+        default: 6.2.2
+      plugin-check-ignore-codes:
+        description: Plugin Check codes to ignore (comma-separated), for known false positives.
+        type: string
+        default: ''
+      force:
+        description: Run the tests even when "Tested up to" is already the newest WordPress.
+        type: boolean
+        default: false
+      dry-run:
+        description: Test only. Never commit, push, open an issue or send anything to WordPress.org.
+        type: boolean
+        default: false
+      pretend-tested-up-to:
+        description: Test input for manual runs. Treat readme.txt's "Tested up to" as this value.
+        type: string
+        default: ''
+    secrets:
+      CI_VENDOR_DEPLOY_KEY:
+        required: false
+      ACF_PRO_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    # Never on pull requests from forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      wp: ${{ steps.plan.outputs.wp }}
+      wp-minor: ${{ steps.plan.outputs.wp-minor }}
+      tested: ${{ steps.plan.outputs.tested }}
+      is-new: ${{ steps.plan.outputs.is-new }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      skipped: ${{ steps.plan.outputs.skipped }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compare the newest WordPress with "Tested up to"
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          STACKS: ${{ inputs.stacks }}
+          PHP_MAX: ${{ inputs.php-max }}
+          FORCE: ${{ inputs.force }}
+          PRETEND: ${{ inputs.pretend-tested-up-to }}
+          HAS_VENDOR_KEY: ${{ secrets.CI_VENDOR_DEPLOY_KEY != '' }}
+          HAS_ACF_PRO_KEY: ${{ secrets.ACF_PRO_KEY != '' }}
+        run: |
+          set -euo pipefail
+          field() { grep -m1 -iE "^$1:" readme.txt | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]\r]+$//' || true; }
+          wp=$(curl -fsS --retry 3 https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].current')
+          [[ "$wp" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::Unexpected WordPress version from WordPress.org: $wp"; exit 1; }
+          minor=$(cut -d. -f1,2 <<<"$wp")
+          tested=$(field 'Tested up to')
+          if [ -n "$PRETEND" ]; then
+            [ "$EVENT" = workflow_dispatch ] || { echo "::error::pretend-tested-up-to is for manual runs only."; exit 1; }
+            echo "::notice::Test input: treating \"Tested up to: $tested\" as $PRETEND."
+            tested=$PRETEND
+          fi
+          [ -n "$tested" ] || { echo "::error::readme.txt has no \"Tested up to\"."; exit 1; }
+          is_new=false
+          dpkg --compare-versions "$minor" gt "$tested" && is_new=true
+          echo "Newest WordPress: $wp. Tested up to: $tested. Newer: $is_new."
+
+          run=true
+          case "$EVENT" in
+            schedule) [ "$is_new" = true ] || run=false ;;
+            workflow_dispatch) [ "$is_new" = true ] || [ "$FORCE" = true ] || run=false ;;
+          esac
+          if [ "$run" = false ]; then
+            echo "Nothing new: WordPress $minor is already in \"Tested up to\". No tests needed."
+          fi
+
+          php_min=$(field 'Requires PHP')
+          [ -n "$php_min" ] || { echo "::error::readme.txt has no \"Requires PHP\"."; exit 1; }
+          php=$(jq -cn --arg a "$php_min" --arg b "$PHP_MAX" '[$a, $b] | unique')
+
+          skipped=0; keep='[]'
+          for stack in $(jq -r '.[]' <<<"$STACKS"); do
+            missing=''
+            [[ "$stack" == *oxygen* ]] && [ "$HAS_VENDOR_KEY" != true ] && missing="CI_VENDOR_DEPLOY_KEY"
+            [[ "$stack" == *acf-pro* ]] && [ "$HAS_ACF_PRO_KEY" != true ] && missing="${missing:+$missing and }ACF_PRO_KEY"
+            if [ -n "$missing" ]; then
+              echo "::notice title=Skipped stack $stack::The secret $missing is not available to this run (not set yet, or a fork). These tests did not run."
+              echo "- Skipped **$stack**: secret $missing not available." >> "$GITHUB_STEP_SUMMARY"
+              skipped=$((skipped + 1))
+            else
+              keep=$(jq -c --arg s "$stack" '. + [$s]' <<<"$keep")
+            fi
+          done
+          matrix=$(jq -c --argjson php "$php" '[.[] as $s | $php[] as $p | {stack: $s, php: $p}]' <<<"$keep")
+
+          {
+            echo "run=$run"; echo "wp=$wp"; echo "wp-minor=$minor"; echo "tested=$tested"
+            echo "is-new=$is_new"; echo "matrix=$matrix"; echo "skipped=$skipped"; echo "sha=$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### WordPress $wp (Tested up to: $tested)"
+            if [ "$run" = true ]; then echo "Testing: \`$matrix\`"; else echo "Nothing new. No tests run."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  plugin-check:
+    name: Plugin Check
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build the plugin package (git archive, export-ignore applied)
+        env:
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/build/$SLUG"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/build/$SLUG"
+          echo "BUILD_DIR=$RUNNER_TEMP/build/$SLUG" >> "$GITHUB_ENV"
+      - uses: WordPress/plugin-check-action@10857da14b6c2246d15402b3e69f777edcf8c12e # v1.1.9
+        with:
+          build-dir: ${{ env.BUILD_DIR }}
+          slug: ${{ inputs.slug }}
+          ignore-codes: ${{ inputs.plugin-check-ignore-codes }}
+
+  test:
+    name: PHP ${{ matrix.php }} · ${{ matrix.stack }}
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SLUG: ${{ inputs.slug }}
+      STACK: ${{ matrix.stack }}
+      WP_VERSION: ${{ needs.plan.outputs.wp }}
+      SITE_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: mysqli, curl, zip, gd, intl, mbstring
+          coverage: none
+          tools: composer
+
+      - name: php -l
+        run: |
+          set -uo pipefail
+          fails=0
+          while IFS= read -r -d '' f; do
+            out=$(php -d display_errors=1 -l "$f" 2>&1) || { echo "$out" | grep -v '^Errors parsing'; fails=1; }
+          done < <(git ls-files -z -- '*.php')
+          [ "$fails" = 0 ] && echo "No syntax errors on PHP $(php -r 'echo PHP_VERSION;')."
+          exit "$fails"
+
+      - name: Set up WordPress
+        run: |
+          set -euo pipefail
+          WP_DIR="$RUNNER_TEMP/wordpress"; BIN="$RUNNER_TEMP/wpci-bin"; LOG="$RUNNER_TEMP/wp-debug.log"
+          mkdir -p "$BIN"
+          {
+            echo "WP_DIR=$WP_DIR"; echo "WP_DEBUG_LOG_FILE=$LOG"; echo "WPCI_JAR=$RUNNER_TEMP/wpci-cookies.txt"
+            echo "WPCI_TMP=$RUNNER_TEMP/wpci-pages"; echo "FIXTURES_DIR=$GITHUB_WORKSPACE/tests/fixtures"
+          } >> "$GITHUB_ENV"
+          echo "$BIN" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/wpci-pages"
+
+          curl -fsSL -o "$RUNNER_TEMP/wp-cli.phar" https://github.com/wp-cli/wp-cli/releases/download/v3.0.1/wp-cli-3.0.1.phar
+          echo "1483f4d6e463633adf961044b8dee3d231e74a5b44351cc37705ae42d48314262bd8f026218347211fab8b515d270f678d9665b97359de90c050403c70b6b66d  $RUNNER_TEMP/wp-cli.phar" | sha512sum -c --quiet
+          printf '#!/bin/sh\nexec php -d memory_limit=1G "%s" --path="%s" "$@"\n' "$RUNNER_TEMP/wp-cli.phar" "$WP_DIR" > "$BIN/wp"
+          chmod +x "$BIN/wp"
+          PATH="$BIN:$PATH"
+
+          # The page checks used by tests/ci/run.sh (wpci login|get|order|absent|html|no-html).
+          cat > "$BIN/wpci.php" <<'WPCI'
+          <?php
+          // wpci: page checks for the WordPress compatibility tests. Generic, no site data.
+          //   wpci login                         log in as the test admin (cookie jar in WPCI_JAR)
+          //   wpci get <path> <file> [--admin]   fetch a page of the test site; fails unless HTTP 200
+          //   wpci order <file> <text>...        the page's visible text holds these texts in this order
+          //   wpci absent <file> <text>...       the page's visible text holds none of these texts
+          //   wpci html <file> <snippet>...      the page's HTML holds these snippets
+          //   wpci no-html <file> <snippet>...   the page's HTML holds none of these snippets
+          $cmd = $argv[1] ?? '';
+          $args = array_slice($argv, 2);
+          $site = rtrim((string) getenv('SITE_URL'), '/');
+          $jar = (string) getenv('WPCI_JAR');
+          $fail = 0;
+          function fail(string $m): void { global $fail; $fail = 1; fwrite(STDOUT, "::error::$m\n"); }
+          function ok(string $m): void { fwrite(STDOUT, "  ok: $m\n"); }
+          function http(string $url, bool $cookies, array $opts = []): array {
+              global $jar;
+              $c = curl_init($url);
+              $base = [CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => false, CURLOPT_TIMEOUT => 120];
+              if ($cookies) {
+                  $base += [CURLOPT_COOKIEFILE => $jar, CURLOPT_COOKIEJAR => $jar];
+              }
+              curl_setopt_array($c, $opts + $base);
+              $body = (string) curl_exec($c);
+              return [(int) curl_getinfo($c, CURLINFO_RESPONSE_CODE), $body, curl_error($c)];
+          }
+          function text(string $file): string {
+              $html = (string) file_get_contents($file);
+              $html = (string) preg_replace('#<(script|style|head|noscript)\b.*?</\1>#is', ' ', $html);
+              $text = html_entity_decode(strip_tags($html), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+              return trim((string) preg_replace('/\s+/u', ' ', $text));
+          }
+          switch ($cmd) {
+              case 'login':
+                  @unlink($jar);
+                  http("$site/wp-login.php", true);
+                  [$code, , $err] = http("$site/wp-login.php", true, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query([
+                      'log' => getenv('WP_ADMIN_USER'), 'pwd' => getenv('WP_ADMIN_PASS'), 'testcookie' => '1', 'redirect_to' => "$site/wp-admin/"])]);
+                  $cookies = is_file($jar) ? (string) file_get_contents($jar) : '';
+                  $code === 302 && str_contains($cookies, 'wordpress_logged_in_') ? ok('logged in') : fail("Login failed (HTTP $code $err)");
+                  break;
+              case 'get':
+                  [$path, $file] = $args + ['', ''];
+                  $admin = in_array('--admin', $args, true);
+                  [$code, $body, $err] = http($site . $path, $admin);
+                  file_put_contents($file, $body);
+                  $who = $admin ? 'admin' : 'visitor';
+                  $code === 200 ? ok("$path ($who): HTTP 200") : fail("$path ($who): HTTP $code $err");
+                  break;
+              case 'order':
+                  $text = text((string) array_shift($args));
+                  $at = 0;
+                  foreach ($args as $want) {
+                      $pos = mb_strpos($text, $want, $at);
+                      if ($pos === false) {
+                          fail(mb_strpos($text, $want) === false ? "Missing text: \"$want\"" : "Out of order: \"$want\"");
+                          continue;
+                      }
+                      ok("\"$want\"");
+                      $at = $pos + mb_strlen($want);
+                  }
+                  break;
+              case 'absent':
+                  $text = text((string) array_shift($args));
+                  foreach ($args as $no) {
+                      mb_strpos($text, $no) === false ? ok("not shown: \"$no\"") : fail("Should not be shown: \"$no\"");
+                  }
+                  break;
+              case 'html':
+              case 'no-html':
+                  $html = (string) file_get_contents((string) array_shift($args));
+                  foreach ($args as $snippet) {
+                      $has = str_contains($html, $snippet);
+                      if ($cmd === 'html') {
+                          $has ? ok("HTML has $snippet") : fail("HTML lacks $snippet");
+                      } else {
+                          $has ? fail("HTML should not have $snippet") : ok("HTML has no $snippet");
+                      }
+                  }
+                  break;
+              default:
+                  fwrite(STDERR, "usage: wpci login|get|order|absent|html|no-html ...\n");
+                  exit(2);
+          }
+          exit($fail);
+          WPCI
+          printf '#!/bin/sh\nexec php "%s" "$@"\n' "$BIN/wpci.php" > "$BIN/wpci"
+          chmod +x "$BIN/wpci"
+
+          # A router for PHP's built-in server: pretty permalinks without a web server.
+          cat > "$RUNNER_TEMP/router.php" <<'ROUTER'
+          <?php
+          $root = $_SERVER['DOCUMENT_ROOT'];
+          $path = urldecode((string) parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH));
+          if (is_file($root . $path) || is_file(rtrim($root . $path, '/') . '/index.php')) {
+              return false;
+          }
+          $_SERVER['SCRIPT_NAME'] = '/index.php';
+          $_SERVER['SCRIPT_FILENAME'] = $root . '/index.php';
+          chdir($root);
+          require $root . '/index.php';
+          ROUTER
+
+          sudo systemctl start mysql.service
+          mysql -uroot -proot -e 'CREATE DATABASE wordpress' 2>/dev/null
+
+          wp core download --version="$WP_VERSION" --quiet
+          wp config create --dbname=wordpress --dbuser=root --dbpass=root --dbhost=127.0.0.1 --quiet
+          wp config set WP_DEBUG true --raw --quiet
+          wp config set WP_DEBUG_LOG "$LOG" --quiet
+          wp config set WP_DEBUG_DISPLAY false --raw --quiet
+          wp config set DISABLE_WP_CRON true --raw --quiet
+          wp config set AUTOMATIC_UPDATER_DISABLED true --raw --quiet
+          wp config set WP_ENVIRONMENT_TYPE local --quiet
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          { echo "WP_ADMIN_USER=admin"; echo "WP_ADMIN_PASS=$pass"; } >> "$GITHUB_ENV"
+          wp core install --url="$SITE_URL" --title="Compatibility test" --admin_user=admin --admin_password="$pass" \
+            --admin_email=admin@example.com --skip-email --quiet
+          # WP-CLI can guess the folder into the address; the server serves the site at its root.
+          wp option update home "$SITE_URL" --quiet
+          wp option update siteurl "$SITE_URL" --quiet
+          wp rewrite structure '/%postname%/' --quiet
+          (cd "$WP_DIR" && PHP_CLI_SERVER_WORKERS=4 nohup php -S 127.0.0.1:8080 -t "$WP_DIR" "$RUNNER_TEMP/router.php" \
+            > "$RUNNER_TEMP/php-server.log" 2>&1 &)
+          for i in $(seq 1 30); do curl -fsS -o /dev/null "$SITE_URL/" && break; sleep 1; done
+          echo "WordPress $(wp core version) on PHP $(php -r 'echo PHP_VERSION;') at $SITE_URL"
+
+      - name: Install the plugin (git archive, export-ignore applied)
+        run: |
+          set -euo pipefail
+          mkdir -p "$WP_DIR/wp-content/plugins/$SLUG"
+          git archive HEAD | tar -x -C "$WP_DIR/wp-content/plugins/$SLUG"
+
+      - name: Activate on its own (no builder, no ACF)
+        run: |
+          set -euo pipefail
+          wp plugin activate "$SLUG"
+          wpci login
+          wpci get / "$WPCI_TMP/front.html"
+          wpci get /wp-admin/plugins.php "$WPCI_TMP/plugins.html" --admin
+          if [ -f tests/ci/run.sh ]; then bash tests/ci/run.sh bare; else echo "No tests/ci/run.sh in this plugin."; fi
+
+      - name: Fetch Oxygen (licensed, outside the workspace)
+        if: contains(matrix.stack, 'oxygen')
+        env:
+          CI_VENDOR_DEPLOY_KEY: ${{ secrets.CI_VENDOR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keydir="$RUNNER_TEMP/ci-vendor-ssh"
+          mkdir -p "$keydir"
+          printf '%s\n' "$CI_VENDOR_DEPLOY_KEY" > "$keydir/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keydir/known_hosts"
+          GIT_SSH_COMMAND="ssh -i $keydir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keydir/known_hosts" \
+            git clone --quiet --depth 1 git@github.com:hginnerup-wordpress/ci-vendor.git "$RUNNER_TEMP/ci-vendor"
+          rm -rf "$keydir"
+          echo "Fetched the licensed packages into the runner's temp folder."
+
+      - name: Fetch ACF Pro (licensed, outside the workspace)
+        if: contains(matrix.stack, 'acf-pro')
+        env:
+          ACF_PRO_KEY: ${{ secrets.ACF_PRO_KEY }}
+          ACF_PRO_SITE_URL: ${{ vars.ACF_PRO_SITE_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/acf-pro"
+          mkdir -p "$dir"
+          cat > "$dir/composer.json" <<'JSON'
+          {
+            "repositories": [{"type": "composer", "url": "https://connect.advancedcustomfields.com"}],
+            "require": {"wpengine/advanced-custom-fields-pro": "*"},
+            "config": {"allow-plugins": false}
+          }
+          JSON
+          COMPOSER_AUTH=$(jq -cn --arg u "$ACF_PRO_KEY" --arg p "${ACF_PRO_SITE_URL:-http://localhost}" \
+            '{"http-basic": {"connect.advancedcustomfields.com": {"username": $u, "password": $p}}}')
+          COMPOSER_AUTH="$COMPOSER_AUTH" COMPOSER_CACHE_DIR="$dir/cache" \
+            composer install --working-dir="$dir" --no-interaction --no-progress --quiet
+          test -f "$dir/vendor/wpengine/advanced-custom-fields-pro/acf.php"
+          echo "Fetched ACF Pro into the runner's temp folder."
+
+      - name: Install the stack (${{ matrix.stack }})
+        env:
+          OXYGEN4_VERSION: ${{ inputs.oxygen4-version }}
+          OXYGEN6_VERSION: ${{ inputs.oxygen6-version }}
+        run: |
+          set -euo pipefail
+          plugins="$WP_DIR/wp-content/plugins"
+          # A plugin's first activation can end the WP-CLI process early (a welcome redirect), so check it.
+          activate() {
+            wp plugin activate "$1" --quiet || true
+            wp plugin is-active "$1" || wp plugin activate "$1" --quiet
+            wp plugin is-active "$1" || { echo "::error::$1 does not activate."; exit 1; }
+          }
+          for part in ${STACK//+/ }; do
+            echo "Installing $part"
+            case "$part" in
+              none) ;;
+              oxygen4) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN4_VERSION.zip" --quiet; activate oxygen ;;
+              oxygen6) wp plugin install "$RUNNER_TEMP/ci-vendor/oxygen/oxygen-$OXYGEN6_VERSION.zip" --quiet; activate oxygen ;;
+              acf-pro) cp -r "$RUNNER_TEMP/acf-pro/vendor/wpengine/advanced-custom-fields-pro" "$plugins/"
+                       activate advanced-custom-fields-pro ;;
+              scf) wp plugin install secure-custom-fields --quiet; activate secure-custom-fields ;;
+              acf) wp plugin install advanced-custom-fields --quiet; activate advanced-custom-fields ;;
+              *) echo "::error::Unknown stack part: $part"; exit 1 ;;
+            esac
+          done
+          wp plugin list --status=active --fields=name,version
+
+      - name: Fixtures and checks (tests/ci/run.sh)
+        run: |
+          set -euo pipefail
+          wpci login
+          wpci get / "$WPCI_TMP/front.html"
+          if [ -f tests/ci/run.sh ]; then bash tests/ci/run.sh stack; else echo "No tests/ci/run.sh in this plugin."; fi
+
+      - name: No PHP errors, warnings or notices from the plugin
+        if: always()
+        run: |
+          set -uo pipefail
+          log="${WP_DEBUG_LOG_FILE:-}"
+          if [ -z "$log" ] || [ ! -s "$log" ]; then echo "The PHP log is empty."; exit 0; fi
+          pattern='PHP (Fatal error|Parse error|Recoverable fatal error|Warning|Notice|Deprecated)'
+          # Without timestamps, so repeats count as one line.
+          lines=$(grep -E "$pattern" "$log" | sed -E 's/^\[[^]]*\] //' || true)
+          ours=$(grep -E "/plugins/$SLUG/|/mu-plugins/" <<<"$lines" || true)
+          fatal=$(grep -E 'PHP (Fatal error|Parse error)' "$log" || true)
+          other=$(grep -vE "/plugins/$SLUG/|/mu-plugins/" <<<"$lines" | sort | uniq -c | sort -rn || true)
+          if [ -n "$other" ]; then
+            echo "::group::PHP messages from WordPress or other plugins (not failing)"
+            echo "$other" | head -40
+            echo "::endgroup::"
+          fi
+          status=0
+          if [ -n "$ours" ]; then
+            echo "::error::PHP messages from the plugin or its test fixtures:"
+            echo "$ours" | sort | uniq -c | head -40
+            status=1
+          fi
+          if [ -n "$fatal" ]; then
+            echo "::error::Fatal PHP errors:"
+            echo "$fatal" | sort | uniq -c | head -20
+            status=1
+          fi
+          [ "$status" = 0 ] && echo "No PHP errors, warnings or notices from the plugin."
+          exit "$status"
+
+      - name: Remove the licensed packages and the test site
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ci-vendor" "$RUNNER_TEMP/ci-vendor-ssh" "$RUNNER_TEMP/acf-pro" "$RUNNER_TEMP/wordpress"
+
+  result:
+    name: Result
+    needs: [plan, plugin-check, test]
+    if: always() && needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      actions: read
+    outputs:
+      deploy: ${{ steps.bump.outputs.deploy }}
+      sha: ${{ steps.bump.outputs.sha }}
+    env:
+      SLUG: ${{ inputs.slug }}
+      MAIN_FILE: ${{ inputs.main-file }}
+      WP: ${{ needs.plan.outputs.wp }}
+      MINOR: ${{ needs.plan.outputs.wp-minor }}
+      TESTED: ${{ needs.plan.outputs.tested }}
+      IS_NEW: ${{ needs.plan.outputs.is-new }}
+      SKIPPED: ${{ needs.plan.outputs.skipped }}
+      TESTED_SHA: ${{ needs.plan.outputs.sha }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      EVENT: ${{ github.event_name }}
+      CHECK_RESULT: ${{ needs.plugin-check.result }}
+      TEST_RESULT: ${{ needs.test.result }}
+      MATRIX: ${{ needs.plan.outputs.matrix }}
+    steps:
+      - name: Outcome
+        id: outcome
+        run: |
+          set -euo pipefail
+          passed=false
+          if [ "$CHECK_RESULT" = success ] && { [ "$TEST_RESULT" = success ] || { [ "$TEST_RESULT" = skipped ] && [ "$MATRIX" = '[]' ]; }; }; then
+            passed=true
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          echo "Plugin Check: $CHECK_RESULT. Tests: $TEST_RESULT. Skipped stacks: $SKIPPED. Passed: $passed."
+
+      - &write-guard
+        name: Write the readme-only guard
+        run: |
+          cat > "$RUNNER_TEMP/readme-guard.sh" <<'GUARD'
+          # Refuses unless the commit SHA changes nothing but readme.txt and .wordpress-org/ since the
+          # release in its "Stable tag", and the version is that release's. Needs MAIN_FILE and tags.
+          set -euo pipefail
+          : "${SHA:?}" "${MAIN_FILE:?}"
+          refuse() { echo "::${GUARD_LEVEL:-error} title=Readme-only guard::$1"; exit 1; }
+          field() { git show "$SHA:$1" | grep -m1 -iE "^[[:space:]*#@]*$2:" | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]\r]+$//' || true; }
+          stable=$(field readme.txt 'Stable tag')
+          version=$(field "$MAIN_FILE" 'Version')
+          [ -n "$stable" ] || refuse "readme.txt has no Stable tag."
+          [ "$stable" = "$version" ] || refuse "Stable tag ($stable) and Version ($version) differ."
+          git rev-parse -q --verify "refs/tags/$stable^{commit}" > /dev/null || refuse "There is no release tag $stable."
+          other=$(git diff --name-only "refs/tags/$stable" "$SHA" | grep -vE '^(readme\.txt|\.wordpress-org/.+)$' || true)
+          if [ -n "$other" ]; then
+            echo "Changed since release $stable, besides readme.txt and .wordpress-org/:"
+            echo "$other" | head -50
+            refuse "Since release $stable, other files changed too. Only a release may send them."
+          fi
+          echo "Guard passed: since release $stable only readme.txt or .wordpress-org/ changed, and the version is still $stable."
+          GUARD
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.outcome.outputs.passed == 'true' && env.IS_NEW == 'true'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          # Pushes the readme commit; a push with this token starts no other workflow.
+          persist-credentials: ${{ !inputs.dry-run }}
+
+      - name: Raise "Tested up to"
+        id: bump
+        if: steps.outcome.outputs.passed == 'true' && env.IS_NEW == 'true'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != schedule ] && [ "$EVENT" != workflow_dispatch ]; then
+            echo "Passed on WordPress $MINOR. \"Tested up to\" is raised by the scheduled or a manual run."; exit 0
+          fi
+          if [ "$REF_NAME" != "$DEFAULT_BRANCH" ]; then
+            echo "::notice::Passed on WordPress $MINOR, but this run is on $REF_NAME. Only a run on $DEFAULT_BRANCH raises \"Tested up to\"."; exit 0
+          fi
+          if [ "$SKIPPED" != 0 ]; then
+            echo "::warning::Passed on WordPress $MINOR, but $SKIPPED stack(s) were skipped (missing secrets). \"Tested up to\" stays at $TESTED until every stack has run."; exit 0
+          fi
+          if [ "$(git rev-parse HEAD)" != "$TESTED_SHA" ]; then
+            echo "::warning::$DEFAULT_BRANCH moved since the tested commit. \"Tested up to\" is left for the next run."; exit 0
+          fi
+          current=$(grep -m1 -iE '^Tested up to:' readme.txt | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]\r]+$//')
+          if [ "$current" = "$MINOR" ]; then
+            # Only with pretend-tested-up-to: the guard still runs on the current commit.
+            echo "readme.txt already says \"Tested up to: $MINOR\". Nothing to commit."
+            changed=false
+          else
+            sed -i -E "0,/^Tested up to:.*/s//Tested up to: $MINOR/" readme.txt
+            git diff
+            git add readme.txt
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Raise Tested up to to $MINOR" -m "All compatibility tests passed on WordPress $WP (run $GITHUB_RUN_ID)."
+            changed=true
+          fi
+          git show --stat --format='%h %s' HEAD
+
+          # Readme-only guard (the same check runs again in the deploy job).
+          sha=$(git rev-parse HEAD)
+          on_org=true
+          curl -fs -o /dev/null "https://plugins.svn.wordpress.org/$SLUG/" || on_org=false
+          guard_ok=false
+          if [ "$on_org" = true ]; then
+            SHA="$sha" GUARD_LEVEL=notice bash "$RUNNER_TEMP/readme-guard.sh" && guard_ok=true
+          else
+            echo "::notice::$SLUG is not on WordPress.org yet: there is nothing to send there."
+          fi
+
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice::Dry run: the readme commit is not pushed and nothing goes to WordPress.org. On WordPress.org: $on_org. Guard passed: $guard_ok."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$changed" != true ]; then echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git push origin "HEAD:$DEFAULT_BRANCH"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$on_org" = true ] && [ "$guard_ok" = true ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            [ "$on_org" = true ] && echo "::notice::\"Tested up to: $MINOR\" is on $DEFAULT_BRANCH. Because $DEFAULT_BRANCH has unreleased changes, WordPress.org gets it with the next release."
+          fi
+
+      - name: Open or update the failure issue
+        if: steps.outcome.outputs.passed != 'true' && !inputs.dry-run && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          failing=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
+            -q '.jobs[] | select(.conclusion == "failure") | "- \(.name): \([.steps[] | select(.conclusion == "failure") | .name] | join(", "))"')
+          title="WordPress $MINOR compatibility tests fail"
+          body=$(printf 'The compatibility tests failed on WordPress %s (Tested up to: %s).\n\nFailing checks:\n%s\n\nRun: %s/%s/actions/runs/%s\n\n"Tested up to" stays at %s until the tests pass.' \
+            "$WP" "$TESTED" "${failing:-- (see the run)}" "$SERVER" "$REPO" "$RUN_ID" "$TESTED")
+          number=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number,title \
+            -q ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --repo "$REPO" --body "$body" > /dev/null
+            gh issue comment "$number" --repo "$REPO" --body "Still failing: $SERVER/$REPO/actions/runs/$RUN_ID" > /dev/null
+            echo "Updated issue #$number."
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
+
+  deploy-readme:
+    name: Send readme.txt to WordPress.org
+    needs: result
+    if: needs.result.outputs.deploy == 'true' && !inputs.dry-run
+    runs-on: ubuntu-latest
+    # No required reviewer, limited to the default branch. Holds SVN_USERNAME and SVN_PASSWORD.
+    environment: wordpress-org-readme
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.result.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - *write-guard
+      - name: Refuse unless only readme.txt and .wordpress-org/ changed since the release
+        env:
+          SHA: ${{ needs.result.outputs.sha }}
+          MAIN_FILE: ${{ inputs.main-file }}
+        run: bash "$RUNNER_TEMP/readme-guard.sh"
+      - name: Send readme.txt and assets (no code, no version change)
+        uses: 10up/action-wordpress-plugin-asset-update@2480306f6f693672726d08b5917ea114cb2825f7 # 2.2.0
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+          SLUG: ${{ inputs.slug }}
+          ASSETS_DIR: .wordpress-org
+          IGNORE_OTHER_FILES: false
